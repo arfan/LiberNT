@@ -1,0 +1,112 @@
+/*
+ * PROJECT:     LiberNT host-native tests
+ * LICENSE:     GPL-3.0-or-later
+ * PURPOSE:     Fault injection for synchronous timer deletion
+ */
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef void *HANDLE;
+typedef int32_t NTSTATUS;
+#define WINAPI
+#define NT_SUCCESS(status) ((status) >= 0)
+#define STATUS_SUCCESS 0
+#define STATUS_PENDING 0x103
+#define STATUS_INVALID_PARAMETER_1 ((NTSTATUS)0xc00000ef)
+#define STATUS_NO_MEMORY ((NTSTATUS)0xc0000017)
+#define STATUS_INVALID_HANDLE ((NTSTATUS)0xc0000008)
+#define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
+#define EVENT_ALL_ACCESS 0x1f0003
+#define SynchronizationEvent 1
+#define FALSE false
+
+struct timer_queue { int cs; };
+struct queue_timer
+{
+    struct timer_queue *q;
+    HANDLE event;
+    unsigned int runcount;
+    bool destroy;
+};
+
+static int completion;
+static unsigned int closes, waits;
+static NTSTATUS create_status, wait_status;
+
+static NTSTATUS NtCreateEvent(HANDLE *event, unsigned int access, void *attributes,
+                              int type, bool initial_state)
+{
+    assert(access == EVENT_ALL_ACCESS && attributes == NULL);
+    assert(type == SynchronizationEvent && !initial_state);
+    if (create_status == STATUS_SUCCESS)
+        *event = &completion;
+    return create_status;
+}
+
+static void RtlEnterCriticalSection(int *cs)
+{
+    assert((*cs)++ == 0);
+}
+
+static void RtlLeaveCriticalSection(int *cs)
+{
+    assert((*cs)-- == 1);
+}
+
+static void queue_destroy_timer(struct queue_timer *timer)
+{
+    assert(timer->q->cs == 1);
+    timer->destroy = true;
+}
+
+static NTSTATUS NtWaitForSingleObject(HANDLE event, bool alertable, void *timeout)
+{
+    assert(event == &completion && !alertable && timeout == NULL);
+    ++waits;
+    return wait_status;
+}
+
+static void NtClose(HANDLE event)
+{
+    assert(event == &completion);
+    ++closes;
+}
+
+@timer_delete@
+
+int main(int argc, char **argv)
+{
+    struct timer_queue queue = {0};
+    struct queue_timer timer = {&queue, NULL, 1, false};
+    NTSTATUS status;
+
+    assert(argc == 2);
+    switch (argv[1][0])
+    {
+        case 'c':
+            create_status = STATUS_NO_MEMORY;
+            status = RtlDeleteTimer(&queue, &timer, INVALID_HANDLE_VALUE);
+            assert(status == STATUS_NO_MEMORY);
+            assert(!timer.destroy && timer.event == NULL);
+            assert(waits == 0 && closes == 0);
+            /* The same timer can still be deleted after the allocation failure. */
+            create_status = STATUS_SUCCESS;
+            wait_status = STATUS_SUCCESS;
+            status = RtlDeleteTimer(&queue, &timer, INVALID_HANDLE_VALUE);
+            assert(status == STATUS_SUCCESS);
+            break;
+        case 'w':
+            wait_status = STATUS_INVALID_HANDLE;
+            status = RtlDeleteTimer(&queue, &timer, INVALID_HANDLE_VALUE);
+            assert(status == STATUS_INVALID_HANDLE);
+            break;
+        default:
+            abort();
+    }
+
+    assert(timer.destroy && waits == 1 && closes == 1 && queue.cs == 0);
+    return 0;
+}

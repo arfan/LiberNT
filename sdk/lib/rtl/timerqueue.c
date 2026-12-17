@@ -619,8 +619,9 @@ NTSTATUS WINAPI RtlDeleteTimer(HANDLE TimerQueue, HANDLE Timer,
     if (CompletionEvent == INVALID_HANDLE_VALUE)
     {
         status = NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, FALSE);
-        if (status == STATUS_SUCCESS)
-            status = STATUS_PENDING;
+        if (!NT_SUCCESS(status))
+            return status;
+        status = STATUS_PENDING;
     }
     else if (CompletionEvent)
         event = CompletionEvent;
@@ -635,10 +636,7 @@ NTSTATUS WINAPI RtlDeleteTimer(HANDLE TimerQueue, HANDLE Timer,
     if (CompletionEvent == INVALID_HANDLE_VALUE && event)
     {
         if (status == STATUS_PENDING)
-        {
-            NtWaitForSingleObject(event, FALSE, NULL);
-            status = STATUS_SUCCESS;
-        }
+            status = NtWaitForSingleObject(event, FALSE, NULL);
         NtClose(event);
     }
 
