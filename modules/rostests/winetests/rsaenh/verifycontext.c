@@ -31,4 +31,6 @@ START_TEST(verifycontext)
     ok(!GetModuleHandleW(L"crypt32.dll"), "Generating random bytes loaded crypt32\n");
     Result = CryptReleaseContext(Provider, 0);
     ok(Result, "CryptReleaseContext failed: %#lx\n", GetLastError());
+    ok(GetModuleHandleW(L"rsaenh.dll") != NULL,
+       "The provider module was unloaded after CryptReleaseContext\n");
 }

@@ -49,6 +49,35 @@ WINE_DEFAULT_DEBUG_CHANNEL(crypt);
 
 static HWND crypt_hWindow;
 
+typedef struct _CRYPT_PROVIDER_CACHE
+{
+    LIST_ENTRY Entry;
+    PWSTR ImagePath;
+    HMODULE Module;
+    PROVFUNCS Funcs;
+} CRYPT_PROVIDER_CACHE, *PCRYPT_PROVIDER_CACHE;
+
+typedef struct _CRYPT_DEFAULT_PROVIDER
+{
+    LIST_ENTRY Entry;
+    DWORD ProviderType;
+    PWSTR ProviderName;
+} CRYPT_DEFAULT_PROVIDER, *PCRYPT_DEFAULT_PROVIDER;
+
+typedef struct _CRYPT_PROVIDER_INFO
+{
+    LIST_ENTRY Entry;
+    DWORD ProviderType;
+    PWSTR ProviderName;
+    PWSTR ImagePath;
+} CRYPT_PROVIDER_INFO, *PCRYPT_PROVIDER_INFO;
+
+static LIST_ENTRY CryptProviderCache = { &CryptProviderCache, &CryptProviderCache };
+static LIST_ENTRY CryptDefaultProviderCache = { &CryptDefaultProviderCache, &CryptDefaultProviderCache };
+static LIST_ENTRY CryptProviderInfoCache = { &CryptProviderInfoCache, &CryptProviderInfoCache };
+static SRWLOCK CryptProviderCacheLock = SRWLOCK_INIT;
+static INIT_ONCE CryptMachineGuidOnce = INIT_ONCE_STATIC_INIT;
+
 #define CRYPT_Alloc(size) (LocalAlloc(LMEM_ZEROINIT, size))
 #define CRYPT_Free(buffer) (LocalFree(buffer))
 
@@ -205,28 +234,14 @@ static void CALLBACK CRYPT_ReturnhWnd(HWND *phWnd)
 	if (phWnd) *phWnd = crypt_hWindow;
 }
 
-#define CRYPT_GetProvFunc(name) \
-	if ( !(provider->pFuncs->p##name = (void*)GetProcAddress(provider->hModule, #name)) ) goto error
-#define CRYPT_GetProvFuncOpt(name) \
-	provider->pFuncs->p##name = (void*)GetProcAddress(provider->hModule, #name)
-static PCRYPTPROV CRYPT_LoadProvider(PCWSTR pImage)
+static BOOL CRYPT_LoadProviderFuncs(HMODULE hModule, PPROVFUNCS pFuncs)
 {
-	PCRYPTPROV provider;
-	DWORD errorcode = ERROR_NOT_ENOUGH_MEMORY;
-
-	if ( !(provider = CRYPT_Alloc(sizeof(CRYPTPROV))) ) goto error;
-	if ( !(provider->pFuncs = CRYPT_Alloc(sizeof(PROVFUNCS))) ) goto error;
-	if ( !(provider->pVTable = CRYPT_Alloc(sizeof(VTableProvStruc))) ) goto error;
-	if ( !(provider->hModule = LoadLibraryW(pImage)) )
-	{
-		errorcode = (GetLastError() == ERROR_FILE_NOT_FOUND) ? NTE_PROV_DLL_NOT_FOUND : NTE_PROVIDER_DLL_FAIL;
-		FIXME("Failed to load dll %s\n", debugstr_w(pImage));
-		goto error;
-	}
-	provider->dwMagic = MAGIC_CRYPTPROV;
-	provider->refcount = 1;
-
-	errorcode = NTE_PROVIDER_DLL_FAIL;
+#define CRYPT_GetProvFunc(name) \
+	if ( !(pFuncs->p##name = (void*)GetProcAddress(hModule, #name)) ) return FALSE
+#define CRYPT_GetProvFuncOpt(name) \
+	pFuncs->p##name = (void*)GetProcAddress(hModule, #name)
+	ASSERT(hModule != NULL);
+	ASSERT(pFuncs != NULL);
 	CRYPT_GetProvFunc(CPAcquireContext);
 	CRYPT_GetProvFunc(CPCreateHash);
 	CRYPT_GetProvFunc(CPDecrypt);
@@ -252,6 +267,124 @@ static PCRYPTPROV CRYPT_LoadProvider(PCWSTR pImage)
 	CRYPT_GetProvFunc(CPSetProvParam);
 	CRYPT_GetProvFunc(CPSignHash);
 	CRYPT_GetProvFunc(CPVerifySignature);
+	return TRUE;
+#undef CRYPT_GetProvFunc
+#undef CRYPT_GetProvFuncOpt
+}
+
+static PCRYPT_PROVIDER_CACHE CRYPT_FindProvider(PCWSTR pImage)
+{
+	PCRYPT_PROVIDER_CACHE Cached;
+	PLIST_ENTRY Entry;
+
+	ASSERT(pImage != NULL);
+	RtlAcquireSRWLockShared(&CryptProviderCacheLock);
+	for (Entry = CryptProviderCache.Flink; Entry != &CryptProviderCache; Entry = Entry->Flink)
+	{
+		Cached = CONTAINING_RECORD(Entry, CRYPT_PROVIDER_CACHE, Entry);
+		ASSERT(Cached->ImagePath != NULL);
+		ASSERT(Cached->Module != NULL);
+		if (!lstrcmpiW(Cached->ImagePath, pImage))
+		{
+			RtlReleaseSRWLockShared(&CryptProviderCacheLock);
+			return Cached;
+		}
+	}
+	RtlReleaseSRWLockShared(&CryptProviderCacheLock);
+	return NULL;
+}
+
+static PCRYPT_PROVIDER_CACHE CRYPT_GetProvider(PCWSTR pImage)
+{
+	PCRYPT_PROVIDER_CACHE Cached, Existing;
+	PROVFUNCS Funcs;
+	HMODULE Module;
+	PLIST_ENTRY Entry;
+	SIZE_T Length;
+	DWORD Error;
+
+	ASSERT(pImage != NULL);
+	Cached = CRYPT_FindProvider(pImage);
+	if (Cached)
+		return Cached;
+
+	Module = LoadLibraryW(pImage);
+	if (!Module)
+	{
+		Error = GetLastError();
+		SetLastError((Error == ERROR_FILE_NOT_FOUND) ? NTE_PROV_DLL_NOT_FOUND : NTE_PROVIDER_DLL_FAIL);
+		FIXME("Failed to load dll %s\n", debugstr_w(pImage));
+		return NULL;
+	}
+
+	if (!CRYPT_LoadProviderFuncs(Module, &Funcs))
+	{
+		FreeLibrary(Module);
+		SetLastError(NTE_PROVIDER_DLL_FAIL);
+		return NULL;
+	}
+
+	Length = (lstrlenW(pImage) + 1) * sizeof(WCHAR);
+	Cached = CRYPT_Alloc(sizeof(*Cached) + Length);
+	if (!Cached)
+	{
+		FreeLibrary(Module);
+		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+		return NULL;
+	}
+	Cached->ImagePath = (PWSTR)(Cached + 1);
+	lstrcpyW(Cached->ImagePath, pImage);
+	Cached->Module = Module;
+	Cached->Funcs = Funcs;
+
+	RtlAcquireSRWLockExclusive(&CryptProviderCacheLock);
+	for (Entry = CryptProviderCache.Flink; Entry != &CryptProviderCache; Entry = Entry->Flink)
+	{
+		Existing = CONTAINING_RECORD(Entry, CRYPT_PROVIDER_CACHE, Entry);
+		if (!lstrcmpiW(Existing->ImagePath, pImage))
+		{
+			RtlReleaseSRWLockExclusive(&CryptProviderCacheLock);
+			FreeLibrary(Module);
+			CRYPT_Free(Cached);
+			return Existing;
+		}
+	}
+	InsertTailList(&CryptProviderCache, &Cached->Entry);
+	RtlReleaseSRWLockExclusive(&CryptProviderCacheLock);
+	return Cached;
+}
+
+static PCRYPTPROV CRYPT_LoadProvider(PCWSTR pImage)
+{
+	PCRYPT_PROVIDER_CACHE Cached;
+	PCRYPTPROV provider;
+
+	ASSERT(pImage != NULL);
+	Cached = CRYPT_GetProvider(pImage);
+	if (!Cached)
+		return NULL;
+
+	provider = CRYPT_Alloc(sizeof(CRYPTPROV));
+	if (!provider)
+	{
+		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+		return NULL;
+	}
+	provider->pVTable = CRYPT_Alloc(sizeof(VTableProvStruc));
+	if (!provider->pVTable)
+	{
+		CRYPT_Free(provider);
+		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+		return NULL;
+	}
+
+	provider->hModule = Cached->Module;
+	provider->pFuncs = &Cached->Funcs;
+	provider->dwMagic = MAGIC_CRYPTPROV;
+	provider->refcount = 1;
+	ASSERT(provider->pFuncs != NULL);
+	ASSERT(provider->pFuncs->pCPAcquireContext != NULL);
+	ASSERT(provider->pVTable != NULL);
 
 	/* FIXME: Not sure what the pbContextInfo field is for.
 	 *        Does it need memory allocation?
@@ -264,23 +397,272 @@ static PCRYPTPROV CRYPT_LoadProvider(PCWSTR pImage)
 	provider->pVTable->cbContextInfo = 0;
 	provider->pVTable->pszProvName = NULL;
 	return provider;
-
-error:
-	SetLastError(errorcode);
-	if (provider)
-	{
-		provider->dwMagic = 0;
-		if (provider->hModule)
-			FreeLibrary(provider->hModule);
-		CRYPT_Free(provider->pVTable);
-		CRYPT_Free(provider->pFuncs);
-		CRYPT_Free(provider);
-	}
-	return NULL;
 }
-#undef CRYPT_GetProvFunc
-#undef CRYPT_GetProvFuncOpt
 
+
+static void CRYPT_CreateMachineGuid(void);
+
+static BOOL CALLBACK CRYPT_InitMachineGuid(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *Context)
+{
+    CRYPT_CreateMachineGuid();
+    return TRUE;
+}
+
+static PWSTR CRYPT_AllocString(PCWSTR String)
+{
+    PWSTR Copy;
+    SIZE_T Length;
+
+    ASSERT(String != NULL);
+    Length = (lstrlenW(String) + 1) * sizeof(WCHAR);
+    Copy = CRYPT_Alloc(Length);
+    if (!Copy)
+    {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    lstrcpyW(Copy, String);
+    return Copy;
+}
+
+static PWSTR CRYPT_GetDefaultProviderName(DWORD dwProvType)
+{
+    PCRYPT_DEFAULT_PROVIDER Cached;
+    PLIST_ENTRY Link;
+    PWSTR ProvName = NULL, KeyName;
+    HKEY Key = NULL;
+    DWORD KeyType, Len;
+    LONG Result;
+
+    ASSERT(dwProvType >= 1 && dwProvType <= MAXPROVTYPES);
+    RtlAcquireSRWLockShared(&CryptProviderCacheLock);
+    for (Link = CryptDefaultProviderCache.Flink; Link != &CryptDefaultProviderCache; Link = Link->Flink)
+    {
+        Cached = CONTAINING_RECORD(Link, CRYPT_DEFAULT_PROVIDER, Entry);
+        ASSERT(Cached->ProviderName != NULL);
+        if (Cached->ProviderType == dwProvType)
+        {
+            ProvName = CRYPT_AllocString(Cached->ProviderName);
+            RtlReleaseSRWLockShared(&CryptProviderCacheLock);
+            return ProvName;
+        }
+    }
+    RtlReleaseSRWLockShared(&CryptProviderCacheLock);
+
+    if (!(KeyName = CRYPT_GetTypeKeyName(dwProvType, TRUE)))
+    {
+        SetLastError(NTE_PROV_TYPE_NOT_DEF);
+        return NULL;
+    }
+    if (RegOpenKeyW(HKEY_CURRENT_USER, KeyName, &Key))
+    {
+        CRYPT_Free(KeyName);
+        if (!(KeyName = CRYPT_GetTypeKeyName(dwProvType, FALSE)))
+        {
+            SetLastError(NTE_PROV_TYPE_NOT_DEF);
+            return NULL;
+        }
+        if (RegOpenKeyW(HKEY_LOCAL_MACHINE, KeyName, &Key))
+        {
+            CRYPT_Free(KeyName);
+            SetLastError(NTE_PROV_TYPE_NOT_DEF);
+            return NULL;
+        }
+    }
+    CRYPT_Free(KeyName);
+    Len = 0;
+    Result = RegQueryValueExW(Key, L"Name", NULL, &KeyType, NULL, &Len);
+    if (Result != ERROR_SUCCESS || !Len || KeyType != REG_SZ)
+    {
+        RegCloseKey(Key);
+        SetLastError(NTE_PROV_TYPE_ENTRY_BAD);
+        return NULL;
+    }
+    if (!(ProvName = CRYPT_Alloc(Len)))
+    {
+        RegCloseKey(Key);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    Result = RegQueryValueExW(Key, L"Name", NULL, NULL, (LPBYTE)ProvName, &Len);
+    RegCloseKey(Key);
+    if (Result != ERROR_SUCCESS)
+    {
+        CRYPT_Free(ProvName);
+        SetLastError(NTE_PROV_TYPE_ENTRY_BAD);
+        return NULL;
+    }
+
+    if (ProvName[0])
+    {
+        PCRYPT_DEFAULT_PROVIDER NewEntry;
+        SIZE_T NameLength = (lstrlenW(ProvName) + 1) * sizeof(WCHAR);
+
+        NewEntry = CRYPT_Alloc(sizeof(*NewEntry) + NameLength);
+        if (NewEntry)
+        {
+            NewEntry->ProviderType = dwProvType;
+            NewEntry->ProviderName = (PWSTR)(NewEntry + 1);
+            lstrcpyW(NewEntry->ProviderName, ProvName);
+            RtlAcquireSRWLockExclusive(&CryptProviderCacheLock);
+            for (Link = CryptDefaultProviderCache.Flink; Link != &CryptDefaultProviderCache; Link = Link->Flink)
+            {
+                Cached = CONTAINING_RECORD(Link, CRYPT_DEFAULT_PROVIDER, Entry);
+                if (Cached->ProviderType == dwProvType)
+                {
+                    PWSTR Copy = CRYPT_AllocString(Cached->ProviderName);
+                    RtlReleaseSRWLockExclusive(&CryptProviderCacheLock);
+                    CRYPT_Free(NewEntry);
+                    CRYPT_Free(ProvName);
+                    return Copy;
+                }
+            }
+            InsertTailList(&CryptDefaultProviderCache, &NewEntry->Entry);
+            RtlReleaseSRWLockExclusive(&CryptProviderCacheLock);
+        }
+    }
+    return ProvName;
+}
+
+static PWSTR CRYPT_GetProviderImagePath(PCWSTR ProvName, DWORD dwProvType)
+{
+    PCRYPT_PROVIDER_INFO Cached;
+    PLIST_ENTRY Link;
+    PWSTR ImagePath = NULL, KeyName, Temp = NULL;
+    HKEY Key;
+    DWORD KeyType, Type, Len;
+    LONG Result;
+
+    ASSERT(ProvName != NULL);
+    RtlAcquireSRWLockShared(&CryptProviderCacheLock);
+    for (Link = CryptProviderInfoCache.Flink; Link != &CryptProviderInfoCache; Link = Link->Flink)
+    {
+        Cached = CONTAINING_RECORD(Link, CRYPT_PROVIDER_INFO, Entry);
+        ASSERT(Cached->ProviderName != NULL);
+        ASSERT(Cached->ImagePath != NULL);
+        if (Cached->ProviderType == dwProvType && !lstrcmpiW(Cached->ProviderName, ProvName))
+        {
+            ImagePath = CRYPT_AllocString(Cached->ImagePath);
+            RtlReleaseSRWLockShared(&CryptProviderCacheLock);
+            return ImagePath;
+        }
+    }
+    RtlReleaseSRWLockShared(&CryptProviderCacheLock);
+
+    if (!(KeyName = CRYPT_GetProvKeyName(ProvName)))
+        return NULL;
+    Result = RegOpenKeyW(HKEY_LOCAL_MACHINE, KeyName, &Key);
+    CRYPT_Free(KeyName);
+    if (Result != ERROR_SUCCESS)
+    {
+        SetLastError(NTE_KEYSET_NOT_DEF);
+        return NULL;
+    }
+    Len = sizeof(DWORD);
+    Result = RegQueryValueExW(Key, L"Type", NULL, NULL, (BYTE*)&Type, &Len);
+    if (Result != ERROR_SUCCESS)
+    {
+        RegCloseKey(Key);
+        SetLastError(NTE_PROV_TYPE_ENTRY_BAD);
+        return NULL;
+    }
+    if (Type != dwProvType)
+    {
+        TRACE("Crypto provider has wrong type (%ld vs expected %ld).\n", Type, dwProvType);
+        RegCloseKey(Key);
+        SetLastError(NTE_PROV_TYPE_NO_MATCH);
+        return NULL;
+    }
+    Result = RegQueryValueExW(Key, L"Image Path", NULL, &KeyType, NULL, &Len);
+    if (Result != ERROR_SUCCESS || KeyType != REG_SZ)
+    {
+        TRACE("error %ld reading size of 'Image Path' from registry\n", Result);
+        RegCloseKey(Key);
+        SetLastError(NTE_PROV_TYPE_ENTRY_BAD);
+        return NULL;
+    }
+    if (!(Temp = CRYPT_Alloc(Len)))
+    {
+        RegCloseKey(Key);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    Result = RegQueryValueExW(Key, L"Image Path", NULL, NULL, (LPBYTE)Temp, &Len);
+    RegCloseKey(Key);
+    if (Result != ERROR_SUCCESS)
+    {
+        TRACE("error %ld reading 'Image Path' from registry\n", Result);
+        CRYPT_Free(Temp);
+        SetLastError(NTE_PROV_TYPE_ENTRY_BAD);
+        return NULL;
+    }
+    Len = ExpandEnvironmentStringsW(Temp, NULL, 0);
+    if (!(ImagePath = CRYPT_Alloc(Len * sizeof(WCHAR))))
+    {
+        CRYPT_Free(Temp);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    if (!ExpandEnvironmentStringsW(Temp, ImagePath, Len))
+    {
+        CRYPT_Free(Temp);
+        CRYPT_Free(ImagePath);
+        return NULL;
+    }
+    CRYPT_Free(Temp);
+
+    {
+        PCRYPT_PROVIDER_INFO NewEntry;
+        SIZE_T NameLength = (lstrlenW(ProvName) + 1) * sizeof(WCHAR);
+        SIZE_T PathLength = (lstrlenW(ImagePath) + 1) * sizeof(WCHAR);
+
+        NewEntry = CRYPT_Alloc(sizeof(*NewEntry) + NameLength + PathLength);
+        if (NewEntry)
+        {
+            NewEntry->ProviderType = dwProvType;
+            NewEntry->ProviderName = (PWSTR)(NewEntry + 1);
+            lstrcpyW(NewEntry->ProviderName, ProvName);
+            NewEntry->ImagePath = (PWSTR)((PBYTE)NewEntry->ProviderName + NameLength);
+            lstrcpyW(NewEntry->ImagePath, ImagePath);
+            RtlAcquireSRWLockExclusive(&CryptProviderCacheLock);
+            for (Link = CryptProviderInfoCache.Flink; Link != &CryptProviderInfoCache; Link = Link->Flink)
+            {
+                Cached = CONTAINING_RECORD(Link, CRYPT_PROVIDER_INFO, Entry);
+                if (Cached->ProviderType == dwProvType && !lstrcmpiW(Cached->ProviderName, ProvName))
+                {
+                    PWSTR Copy = CRYPT_AllocString(Cached->ImagePath);
+                    RtlReleaseSRWLockExclusive(&CryptProviderCacheLock);
+                    CRYPT_Free(NewEntry);
+                    CRYPT_Free(ImagePath);
+                    return Copy;
+                }
+            }
+            InsertTailList(&CryptProviderInfoCache, &NewEntry->Entry);
+            RtlReleaseSRWLockExclusive(&CryptProviderCacheLock);
+        }
+    }
+    return ImagePath;
+}
+
+static void CRYPT_FlushLookupCache(void)
+{
+    PLIST_ENTRY Link;
+
+    RtlAcquireSRWLockExclusive(&CryptProviderCacheLock);
+    while (CryptDefaultProviderCache.Flink != &CryptDefaultProviderCache)
+    {
+        Link = CryptDefaultProviderCache.Flink;
+        RemoveEntryList(Link);
+        CRYPT_Free(CONTAINING_RECORD(Link, CRYPT_DEFAULT_PROVIDER, Entry));
+    }
+    while (CryptProviderInfoCache.Flink != &CryptProviderInfoCache)
+    {
+        Link = CryptProviderInfoCache.Flink;
+        RemoveEntryList(Link);
+        CRYPT_Free(CONTAINING_RECORD(Link, CRYPT_PROVIDER_INFO, Entry));
+    }
+    RtlReleaseSRWLockExclusive(&CryptProviderCacheLock);
+}
 
 static void CRYPT_CreateMachineGuid(void)
 {
@@ -362,11 +744,8 @@ BOOL WINAPI CryptAcquireContextW (HCRYPTPROV *phProv, LPCWSTR pszContainer,
 		LPCWSTR pszProvider, DWORD dwProvType, DWORD dwFlags)
 {
 	PCRYPTPROV pProv = NULL;
-	HKEY key;
-	PWSTR imagepath = NULL, keyname = NULL, provname = NULL, temp = NULL;
+	PWSTR imagepath = NULL, provname = NULL;
 	PSTR provnameA = NULL, pszContainerA = NULL;
-	DWORD keytype, type, len;
-	ULONG r;
 
 	TRACE("(%p, %s, %s, %ld, %08lx)\n", phProv, debugstr_w(pszContainer),
 		debugstr_w(pszProvider), dwProvType, dwFlags);
@@ -384,59 +763,13 @@ BOOL WINAPI CryptAcquireContextW (HCRYPTPROV *phProv, LPCWSTR pszContainer,
 	}
 
 	/* Make sure the MachineGuid value exists */
-	CRYPT_CreateMachineGuid();
+	InitOnceExecuteOnce(&CryptMachineGuidOnce, CRYPT_InitMachineGuid, NULL, NULL);
 
 	if (!pszProvider || !*pszProvider)
 	{
-		/* No CSP name specified so try the user default CSP first
-		 * then try the machine default CSP
-		 */
-		if ( !(keyname = CRYPT_GetTypeKeyName(dwProvType, TRUE)) ) {
-			TRACE("No provider registered for crypto provider type %ld.\n", dwProvType);
-			SetLastError(NTE_PROV_TYPE_NOT_DEF);
-			return FALSE;
-		}
-		if (RegOpenKeyW(HKEY_CURRENT_USER, keyname, &key))
-		{
-			CRYPT_Free(keyname);
-			if ( !(keyname = CRYPT_GetTypeKeyName(dwProvType, FALSE)) ) {
-				TRACE("No type registered for crypto provider type %ld.\n", dwProvType);
-				RegCloseKey(key);
-				SetLastError(NTE_PROV_TYPE_NOT_DEF);
-				goto error;
-			}
-			if (RegOpenKeyW(HKEY_LOCAL_MACHINE, keyname, &key)) {
-				TRACE("Did not find registry entry of crypto provider for %s.\n", debugstr_w(keyname));
-				CRYPT_Free(keyname);
-				RegCloseKey(key);
-				SetLastError(NTE_PROV_TYPE_NOT_DEF);
-				goto error;
-			}
-		}
-		CRYPT_Free(keyname);
-		r = RegQueryValueExW(key, L"Name", NULL, &keytype, NULL, &len);
-		if( r != ERROR_SUCCESS || !len || keytype != REG_SZ)
-		{
-			TRACE("error %ld reading size of 'Name' from registry\n", r );
-			RegCloseKey(key);
-			SetLastError(NTE_PROV_TYPE_ENTRY_BAD);
+		provname = CRYPT_GetDefaultProviderName(dwProvType);
+		if (!provname)
 			goto error;
-		}
-		if(!(provname = CRYPT_Alloc(len)))
-		{
-			RegCloseKey(key);
-			SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-			goto error;
-		}
-		r = RegQueryValueExW(key, L"Name", NULL, NULL, (LPBYTE)provname, &len);
-		if( r != ERROR_SUCCESS )
-		{
-			TRACE("error %ld reading 'Name' from registry\n", r );
-			RegCloseKey(key);
-			SetLastError(NTE_PROV_TYPE_ENTRY_BAD);
-			goto error;
-		}
-		RegCloseKey(key);
 	} else {
 		if ( !(provname = CRYPT_Alloc((lstrlenW(pszProvider) +1)*sizeof(WCHAR))) )
 		{
@@ -446,62 +779,10 @@ BOOL WINAPI CryptAcquireContextW (HCRYPTPROV *phProv, LPCWSTR pszContainer,
 		lstrcpyW(provname, pszProvider);
 	}
 
-	keyname = CRYPT_GetProvKeyName(provname);
-	r = RegOpenKeyW(HKEY_LOCAL_MACHINE, keyname, &key);
-	CRYPT_Free(keyname);
-	if (r != ERROR_SUCCESS)
-	{
-		SetLastError(NTE_KEYSET_NOT_DEF);
+	imagepath = CRYPT_GetProviderImagePath(provname, dwProvType);
+	if (!imagepath)
 		goto error;
-	}
-	len = sizeof(DWORD);
-	r = RegQueryValueExW(key, L"Type", NULL, NULL, (BYTE*)&type, &len);
-	if (r != ERROR_SUCCESS)
-	{
-		SetLastError(NTE_PROV_TYPE_ENTRY_BAD);
-		goto error;
-	}
-	if (type != dwProvType)
-	{
-		TRACE("Crypto provider has wrong type (%ld vs expected %ld).\n", type, dwProvType);
-		SetLastError(NTE_PROV_TYPE_NO_MATCH);
-		goto error;
-	}
 
-	r = RegQueryValueExW(key, L"Image Path", NULL, &keytype, NULL, &len);
-	if ( r != ERROR_SUCCESS || keytype != REG_SZ)
-	{
-		TRACE("error %ld reading size of 'Image Path' from registry\n", r );
-		RegCloseKey(key);
-		SetLastError(NTE_PROV_TYPE_ENTRY_BAD);
-		goto error;
-	}
-	if (!(temp = CRYPT_Alloc(len)))
-	{
-		RegCloseKey(key);
-		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-		goto error;
-	}
-	r = RegQueryValueExW(key, L"Image Path", NULL, NULL, (LPBYTE)temp, &len);
-	if( r != ERROR_SUCCESS )
-	{
-		TRACE("error %ld reading 'Image Path' from registry\n", r );
-		RegCloseKey(key);
-		SetLastError(NTE_PROV_TYPE_ENTRY_BAD);
-		goto error;
-	}
-	RegCloseKey(key);
-	len = ExpandEnvironmentStringsW(temp, NULL, 0);
-	if ( !(imagepath = CRYPT_Alloc(len*sizeof(WCHAR))) )
-	{
-		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-		goto error;
-	}
-	if (!ExpandEnvironmentStringsW(temp, imagepath, len))
-	{
-		/* ExpandEnvironmentStrings will call SetLastError */
-		goto error;
-	}
 	pProv = CRYPT_LoadProvider(imagepath);
 	if (!pProv) {
 		/* CRYPT_LoadProvider calls SetLastError */
@@ -529,17 +810,14 @@ BOOL WINAPI CryptAcquireContextW (HCRYPTPROV *phProv, LPCWSTR pszContainer,
 		{
 			*phProv = 0;
 			pProv->dwMagic = 0;
-			FreeLibrary(pProv->hModule);
 			CRYPT_Free(provnameA);
 			CRYPT_Free(pProv->pVTable);
-			CRYPT_Free(pProv->pFuncs);
 			CRYPT_Free(pProv);
 		} else {
 			*phProv = (HCRYPTPROV)pProv;
 		}
 		CRYPT_Free(pszContainerA);
 		CRYPT_Free(provname);
-		CRYPT_Free(temp);
 		CRYPT_Free(imagepath);
 		return TRUE;
 	}
@@ -548,16 +826,12 @@ error:
 	if (pProv)
 	{
 		pProv->dwMagic = 0;
-		if (pProv->hModule)
-			FreeLibrary(pProv->hModule);
 		CRYPT_Free(pProv->pVTable);
-		CRYPT_Free(pProv->pFuncs);
 		CRYPT_Free(pProv);
 	}
 	CRYPT_Free(pszContainerA);
 	CRYPT_Free(provnameA);
 	CRYPT_Free(provname);
-	CRYPT_Free(temp);
 	CRYPT_Free(imagepath);
 	return FALSE;
 }
@@ -640,6 +914,7 @@ BOOL WINAPI CryptContextAddRef (HCRYPTPROV hProv, DWORD *pdwReserved, DWORD dwFl
 BOOL WINAPI CryptReleaseContext (HCRYPTPROV hProv, DWORD dwFlags)
 {
 	PCRYPTPROV pProv = provider_from_handle(hProv);
+	LONG refcount;
 	BOOL ret = TRUE;
 
 	TRACE("(0x%Ix, %08lx)\n", hProv, dwFlags);
@@ -647,17 +922,17 @@ BOOL WINAPI CryptReleaseContext (HCRYPTPROV hProv, DWORD dwFlags)
 	if (!pProv)
 		return FALSE;
 
-	if (InterlockedDecrement(&pProv->refcount) == 0)
+	refcount = InterlockedDecrement(&pProv->refcount);
+	ASSERT(refcount >= 0);
+	if (refcount == 0)
 	{
 		ret = pProv->pFuncs->pCPReleaseContext(pProv->hPrivate, dwFlags);
 		pProv->dwMagic = 0;
-		FreeLibrary(pProv->hModule);
 #if 0
 		CRYPT_Free(pProv->pVTable->pContextInfo);
 #endif
 		CRYPT_Free(pProv->pVTable->pszProvName);
 		CRYPT_Free(pProv->pVTable);
-		CRYPT_Free(pProv->pFuncs);
 		CRYPT_Free(pProv);
 	}
 	return ret;
@@ -2119,6 +2394,7 @@ BOOL WINAPI CryptSetProviderExW (LPCWSTR pszProvName, DWORD dwProvType, DWORD *p
 		RegCloseKey(hProvKey);
 	}
 	RegCloseKey(hTypeKey);
+	CRYPT_FlushLookupCache();
 
 	return TRUE;
 }
