@@ -9,6 +9,12 @@
 
 #include "net.h"
 
+/* Service messages from netmsgmsg.mc. */
+#define APPERR_3522 3522
+#define APPERR_3523 3523
+#define APPERR_3524 3524
+#define APPERR_3547 3547
+
 /* Enumerate all running services */
 static
 INT
@@ -94,6 +100,58 @@ done:
     return nError;
 }
 
+/* StartService returns once the service dispatcher starts ServiceMain. */
+static
+DWORD
+WaitForServiceStart(
+    SC_HANDLE Service,
+    PCWSTR ServiceName,
+    SERVICE_STATUS *Status)
+{
+    ULONGLONG LastProgress = GetTickCount64();
+    DWORD Checkpoint = 0;
+    BOOL PrintedProgress = FALSE;
+
+    for (;;)
+    {
+        ULONGLONG Elapsed;
+        DWORD Delay;
+
+        if (!QueryServiceStatus(Service, Status))
+            return GetLastError();
+
+        if (Status->dwCurrentState != SERVICE_START_PENDING)
+            break;
+
+        if (!PrintedProgress)
+        {
+            PrintMessageStringV(APPERR_3522, ServiceName);
+            ConPuts(StdOut, L".\n");
+            PrintedProgress = TRUE;
+        }
+
+        if (Status->dwCheckPoint > Checkpoint)
+        {
+            Checkpoint = Status->dwCheckPoint;
+            LastProgress = GetTickCount64();
+        }
+
+        Elapsed = GetTickCount64() - LastProgress;
+        if (Elapsed > Status->dwWaitHint)
+            return ERROR_SERVICE_REQUEST_TIMEOUT;
+
+        /* Use the SCM's recommended polling interval while startup is pending. */
+        Delay = min(max(Status->dwWaitHint / 10, 1000), 10000);
+        Sleep(Delay);
+    }
+
+    if (Status->dwCurrentState == SERVICE_RUNNING)
+        return ERROR_SUCCESS;
+    if (Status->dwWin32ExitCode != ERROR_SUCCESS)
+        return Status->dwWin32ExitCode;
+    return ERROR_SERVICE_NOT_ACTIVE;
+}
+
 /* Start the service argv[2] */
 static
 INT
@@ -102,6 +160,7 @@ StartOneService(INT argc, WCHAR **argv)
     SC_HANDLE hManager = NULL;
     SC_HANDLE hService = NULL;
     LPCWSTR *lpArgVectors = NULL;
+    SERVICE_STATUS Status = {0};
     DWORD dwError = ERROR_SUCCESS;
     INT nError = 0;
     INT i;
@@ -118,7 +177,7 @@ StartOneService(INT argc, WCHAR **argv)
 
     hService = OpenServiceW(hManager,
                             argv[2],
-                            SERVICE_START);
+                            SERVICE_START | SERVICE_QUERY_STATUS);
     if (hService == NULL)
     {
         dwError = GetLastError();
@@ -147,6 +206,27 @@ StartOneService(INT argc, WCHAR **argv)
     {
         dwError = GetLastError();
         nError = 1;
+        goto done;
+    }
+
+    dwError = WaitForServiceStart(hService, argv[2], &Status);
+    if (dwError == ERROR_SUCCESS)
+    {
+        PrintMessageStringV(APPERR_3524, argv[2]);
+    }
+    else
+    {
+        nError = 2;
+        PrintMessageStringV(APPERR_3523, argv[2]);
+        if (dwError == ERROR_SERVICE_SPECIFIC_ERROR)
+        {
+            WCHAR ServiceError[16];
+
+            StringCchPrintfW(ServiceError, ARRAYSIZE(ServiceError), L"%lu",
+                             Status.dwServiceSpecificExitCode);
+            PrintMessageStringV(APPERR_3547, ServiceError);
+            dwError = ERROR_SUCCESS;
+        }
     }
 
 done:
