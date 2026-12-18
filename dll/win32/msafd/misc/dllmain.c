@@ -18,6 +18,7 @@
 #include <wchar.h>
 
 HANDLE GlobalHeap;
+static HMODULE MsafdModule;
 WSPUPCALLTABLE Upcalls;
 DWORD CatalogEntryId; /* CatalogEntryId for upcalls */
 LPWPUCOMPLETEOVERLAPPEDREQUEST lpWPUCompleteOverlappedRequest;
@@ -2285,15 +2286,16 @@ MsafdCompleteConnect(
     HeapFree(GlobalHeap, 0, Context);
 }
 
-static DWORD WINAPI
+static VOID CALLBACK
 MsafdConnectWorker(
+    _In_ PTP_CALLBACK_INSTANCE Instance,
     _In_ PVOID Parameter)
 {
     PMSAFD_CONNECT_CONTEXT Context = Parameter;
 
+    UNREFERENCED_PARAMETER(Instance);
     WaitForSingleObject(Context->Event, INFINITE);
     MsafdCompleteConnect(Context);
-    return 0;
 }
 
 static
@@ -2510,9 +2512,13 @@ WSPConnect(SOCKET Handle,
     {
         if (Status == STATUS_PENDING)
         {
-            if (QueueUserWorkItem(MsafdConnectWorker,
-                                  ConnectContext,
-                                  WT_EXECUTELONGFUNCTION))
+            TP_CALLBACK_ENVIRON Environment = {0};
+
+            /* WSACleanup can release the provider before this callback starts. */
+            Environment.Version = 1;
+            Environment.RaceDll = MsafdModule;
+            Environment.u.s.LongFunction = 1;
+            if (TrySubmitThreadpoolCallback(MsafdConnectWorker, ConnectContext, &Environment))
             {
                 CompletionHandled = TRUE;
                 ConnectContext = NULL;
@@ -5601,6 +5607,7 @@ DllMain(HANDLE hInstDll,
 
         /* Don't need thread attach notifications
         so disable them to improve performance */
+        MsafdModule = hInstDll;
         DisableThreadLibraryCalls(hInstDll);
 
         /* List of DLL Helpers */

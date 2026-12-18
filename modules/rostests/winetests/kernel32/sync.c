@@ -1080,7 +1080,7 @@ static void test_timer_queue(void)
     int n0, n1, n2, n3, n4, n5;
     struct timer_queue_data1 d1, d2, d3, d4;
     HANDLE e, et1, et2;
-    BOOL ret, ret0;
+    BOOL ret;
     DWORD start;
 
     /* Test asynchronous deletion of the queue. */
@@ -1097,16 +1097,19 @@ static void test_timer_queue(void)
     q = CreateTimerQueue();
     ok(q != NULL, "CreateTimerQueue\n");
 
-    /* Not called. */
+    /* An idle timer can be deleted immediately without a completion event. */
     t0 = NULL;
     n0 = 0;
-    ret = CreateTimerQueueTimer(&t0, q, timer_queue_cb1, &n0, 0, 300, 0);
+    ret = CreateTimerQueueTimer(&t0, q, timer_queue_cb1, &n0, INFINITE, 0, WT_EXECUTEONLYONCE);
     ok(ret, "CreateTimerQueueTimer\n");
     ok(t0 != NULL, "CreateTimerQueueTimer\n");
-    ret0 = DeleteTimerQueueTimer(q, t0, NULL);
-    ok((!ret0 && GetLastError() == ERROR_IO_PENDING) ||
-       broken(ret0), /* Win 2000 & XP & 2003 */
-       "DeleteTimerQueueTimer ret=%d le=%lu\n", ret0, GetLastError());
+    if (ret)
+    {
+        SetLastError(0xdeadbeef);
+        ret = DeleteTimerQueueTimer(q, t0, NULL);
+        ok(ret, "DeleteTimerQueueTimer failed, error %lu\n", GetLastError());
+        ok(GetLastError() == 0xdeadbeef, "unexpected last error %lu\n", GetLastError());
+    }
 
     /* Called once.  */
     t1 = NULL;
@@ -1158,8 +1161,7 @@ static void test_timer_queue(void)
 
     ret = DeleteTimerQueueEx(q, INVALID_HANDLE_VALUE);
     ok(ret, "DeleteTimerQueueEx\n");
-    todo_wine
-    ok(n0 == 1 || broken(ret0 && n0 == 0), "Timer callback 0 expected 1 got %d\n", n0);
+    ok(n0 == 0, "Timer callback 0 expected 0 got %d\n", n0);
     ok(n1 == 1, "Timer callback 1 expected 1 got %d\n", n1);
     ok(n2 < n3, "Timer callback 2 & 3 expected %d < %d\n", n2, n3);
     ok(n4 == 0, "Timer callback 4 expected 0 got %d\n", n4);
@@ -1209,8 +1211,7 @@ static void test_timer_queue(void)
     while ((timer_queue_started < 4 || timer_queue_finished < 2) && GetTickCount() - start < 5000)
         Sleep(1);
 
-    /* DeleteTimerQueueTimer always returns PENDING with a NULL event,
-       even if the timer is finished.  */
+    /* The callback cleanup may still be outstanding. */
     SetLastError(0xdeadbeef);
     ret = DeleteTimerQueueTimer(q, t1, NULL);
     ok(ret /* vista */ || GetLastError() == ERROR_IO_PENDING,

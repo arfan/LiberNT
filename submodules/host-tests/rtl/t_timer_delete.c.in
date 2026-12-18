@@ -103,6 +103,19 @@ int main(int argc, char **argv)
             status = RtlDeleteTimer(&queue, &timer, INVALID_HANDLE_VALUE);
             assert(status == STATUS_INVALID_HANDLE);
             break;
+        case 'i':
+            timer.runcount = 0;
+            status = RtlDeleteTimer(&queue, &timer, NULL);
+            assert(status == STATUS_SUCCESS);
+            assert(timer.destroy && timer.event == NULL && queue.cs == 0);
+            assert(waits == 0 && closes == 0);
+            return 0;
+        case 'p':
+            status = RtlDeleteTimer(&queue, &timer, NULL);
+            assert(status == STATUS_PENDING);
+            assert(timer.destroy && timer.event == NULL && queue.cs == 0);
+            assert(waits == 0 && closes == 0);
+            return 0;
         default:
             abort();
     }
